@@ -25,7 +25,7 @@ namespace AudioDuplicator
         }
     }
 
-    // Applies a 2nd-order Butterworth low-pass filter (12 dB/octave) to each audio channel.
+    // Applies a 4th-order Butterworth low-pass filter (24 dB/octave) to each audio channel.
     // The cutoff comes from getCutoffHz on every Read, so the UI can change it while audio plays.
     // A cutoff of 0 means off (the audio passes through unchanged). Supports 32-bit float and
     // 16-bit PCM; other formats pass through unchanged (IsSupported is false).
@@ -42,8 +42,8 @@ namespace AudioDuplicator
         public readonly bool IsSupported;
 
         private int _currentHz;
-        private double _b0, _b1, _b2, _a1, _a2;
-        private readonly double[] _x1, _x2, _y1, _y2;
+        private double[][] _coeffs;
+        private readonly double[,] _x1, _x2, _y1, _y2; // [section, channel]
         private float[] _floatScratch = new float[0];
         private short[] _shortScratch = new short[0];
 
@@ -66,8 +66,9 @@ namespace AudioDuplicator
             _isFloat = isFloat && f.BitsPerSample == 32;
             IsSupported = _isFloat || (isPcm && f.BitsPerSample == 16);
 
-            _x1 = new double[_channels]; _x2 = new double[_channels];
-            _y1 = new double[_channels]; _y2 = new double[_channels];
+            int sections = EqSettings.LowPassSectionCount;
+            _x1 = new double[sections, _channels]; _x2 = new double[sections, _channels];
+            _y1 = new double[sections, _channels]; _y2 = new double[sections, _channels];
         }
 
         public WaveFormat WaveFormat { get { return _source.WaveFormat; } }
@@ -119,32 +120,27 @@ namespace AudioDuplicator
 
         private double Process(int ch, double x)
         {
-            double y = _b0 * x + _b1 * _x1[ch] + _b2 * _x2[ch] - _a1 * _y1[ch] - _a2 * _y2[ch];
-            if (Math.Abs(y) < 1e-20) y = 0; // flush denormals in silence
-            _x2[ch] = _x1[ch]; _x1[ch] = x;
-            _y2[ch] = _y1[ch]; _y1[ch] = y;
-            return y;
+            for (int s = 0; s < _coeffs.Length; s++)
+            {
+                var c = _coeffs[s];
+                double y = c[0] * x + c[1] * _x1[s, ch] + c[2] * _x2[s, ch] - c[3] * _y1[s, ch] - c[4] * _y2[s, ch];
+                if (Math.Abs(y) < 1e-20) y = 0; // flush denormals in silence
+                _x2[s, ch] = _x1[s, ch]; _x1[s, ch] = x;
+                _y2[s, ch] = _y1[s, ch]; _y1[s, ch] = y;
+                x = y;
+            }
+            return x;
         }
 
         private void ResetState()
         {
-            Array.Clear(_x1, 0, _channels); Array.Clear(_x2, 0, _channels);
-            Array.Clear(_y1, 0, _channels); Array.Clear(_y2, 0, _channels);
+            Array.Clear(_x1, 0, _x1.Length); Array.Clear(_x2, 0, _x2.Length);
+            Array.Clear(_y1, 0, _y1.Length); Array.Clear(_y2, 0, _y2.Length);
         }
 
-        // RBJ Audio EQ Cookbook low-pass, Q = 1/sqrt(2).
         private void SetCutoff(int hz)
         {
-            double f = Math.Max(10.0, Math.Min(hz, _sampleRate * 0.45));
-            double w0 = 2 * Math.PI * f / _sampleRate;
-            double cos = Math.Cos(w0);
-            double alpha = Math.Sin(w0) / (2 * 0.7071067811865476);
-            double a0 = 1 + alpha;
-            _b0 = (1 - cos) / 2 / a0;
-            _b1 = (1 - cos) / a0;
-            _b2 = _b0;
-            _a1 = -2 * cos / a0;
-            _a2 = (1 - alpha) / a0;
+            _coeffs = EqSettings.LowPass(hz, _sampleRate);
         }
     }
 
@@ -248,8 +244,8 @@ namespace AudioDuplicator
     //
     // The user sets points (frequency, gain). The constructor turns them into filters so the
     // total response passes through every point:
-    //  - High cut: a fixed-shape Butterworth low-pass with its corner at the highest point
-    //    (at MaxHz when the EQ is off).
+    //  - High cut: a fixed-shape 4th-order Butterworth low-pass with its corner at the highest point
+    //    (when the EQ is on).
     //  - Width: each peaking band is as wide as the distance (in octaves) to its nearest
     //    neighbour point, so bands overlap less when points are close.
     //  - Gain: the bands overlap, so each band's own gain is solved (iteratively) so that the
@@ -259,11 +255,14 @@ namespace AudioDuplicator
         public const int Bands = 3;
         public const int MinHz = 10;
         public const int MaxHz = 250;
+        public const int PlotMaxHz = 500;
         public const double MinDb = -24.0;
         public const double MaxDb = 12.0;
         public const double MinBwOct = 0.25, MaxBwOct = 2.5; // band width limits, octaves
         public const double FilterDbLimit = 36.0;             // limit for solved band gains
         public const double PlotSampleRate = 48000.0;
+        public const int LowPassSectionCount = 2;
+        private static readonly double[] LowPassQ = { 0.541196100146197, 1.30656296487638 };
 
         public readonly bool On;
         public readonly int CutoffHz;          // high-cut corner frequency
@@ -432,8 +431,6 @@ namespace AudioDuplicator
             return new EqSettings(On, f, g);
         }
 
-        public EqSettings Flat() { return new EqSettings(On, _freqHz, new double[Bands]); }
-
         public static int ClampHz(int hz) { return Math.Max(MinHz, Math.Min(MaxHz, hz)); }
 
         // Gains snap to 0.5 dB.
@@ -455,15 +452,20 @@ namespace AudioDuplicator
             return new[] { (1 + alpha * a) / a0, -2 * cos / a0, (1 - alpha * a) / a0, -2 * cos / a0, (1 - alpha / a) / a0 };
         }
 
-        // RBJ Audio EQ Cookbook low-pass, Q = 1/sqrt(2) (Butterworth); same as LowPassWaveProvider.
-        public static double[] LowPass(double hz, double sampleRate)
+        // Two RBJ Audio EQ Cookbook sections form a 4th-order Butterworth low-pass.
+        public static double[][] LowPass(double hz, double sampleRate)
         {
             double f = Math.Max(10.0, Math.Min(hz, sampleRate * 0.45));
             double w0 = 2 * Math.PI * f / sampleRate;
-            double cos = Math.Cos(w0);
-            double alpha = Math.Sin(w0) / (2 * 0.7071067811865476);
-            double a0 = 1 + alpha;
-            return new[] { (1 - cos) / 2 / a0, (1 - cos) / a0, (1 - cos) / 2 / a0, -2 * cos / a0, (1 - alpha) / a0 };
+            double cos = Math.Cos(w0), sin = Math.Sin(w0);
+            var sections = new double[LowPassSectionCount][];
+            for (int i = 0; i < sections.Length; i++)
+            {
+                double alpha = sin / (2 * LowPassQ[i]);
+                double a0 = 1 + alpha;
+                sections[i] = new[] { (1 - cos) / 2 / a0, (1 - cos) / a0, (1 - cos) / 2 / a0, -2 * cos / a0, (1 - alpha) / a0 };
+            }
+            return sections;
         }
 
         private static double BiquadDb(double[] k, double hz, double sampleRate)
@@ -475,12 +477,21 @@ namespace AudioDuplicator
             return 10 * Math.Log10((nr * nr + ni * ni) / (dr * dr + di * di) + 1e-30);
         }
 
-        private double TotalDb(double hz, double[] bandDb, double sampleRate)
+        private double BandsDb(double hz, double[] bandDb, double sampleRate)
         {
-            double sum = BiquadDb(LowPass(CutoffHz, sampleRate), hz, sampleRate);
+            double sum = 0;
             if (!On) return sum;
             for (int b = 0; b < Bands; b++)
                 if (Math.Abs(bandDb[b]) > 1e-6) sum += BiquadDb(Peaking(_freqHz[b], bandDb[b], _q[b], sampleRate), hz, sampleRate);
+            return sum;
+        }
+
+        private double TotalDb(double hz, double[] bandDb, double sampleRate)
+        {
+            if (!On) return 0;
+            double sum = BandsDb(hz, bandDb, sampleRate);
+            var lowPass = LowPass(CutoffHz, sampleRate);
+            for (int i = 0; i < lowPass.Length; i++) sum += BiquadDb(lowPass[i], hz, sampleRate);
             return sum;
         }
 
@@ -492,7 +503,7 @@ namespace AudioDuplicator
 
         public string Describe()
         {
-            if (!On) return "off (high cut " + CutoffHz + " Hz)";
+            if (!On) return "off (equalizer and high cut bypassed)";
             var parts = new string[Bands];
             for (int i = 0; i < Bands; i++)
                 parts[i] = string.Format(CultureInfo.InvariantCulture, "{0}Hz/{1:+0.0;-0.0;0.0}dB", _freqHz[i], _gainDb[i]);
@@ -626,8 +637,8 @@ namespace AudioDuplicator
         }
     }
 
-    // Frequency-response plot of an EqSettings with one draggable point per band:
-    // horizontal = frequency (log, 10..250 Hz), vertical = gain (-24..+12 dB).
+    // Combined EQ and high-cut response with one draggable point per band:
+    // horizontal = frequency (log, 10..500 Hz), vertical = gain (-24..+12 dB).
     // Double-click a point to set its gain to 0 dB.
     public sealed class EqPlot : Control
     {
@@ -660,14 +671,14 @@ namespace AudioDuplicator
         private float XOf(double hz)
         {
             var a = Area;
-            return a.Left + (float)(a.Width * Math.Log(hz / EqSettings.MinHz) / Math.Log((double)EqSettings.MaxHz / EqSettings.MinHz));
+            return a.Left + (float)(a.Width * Math.Log(hz / EqSettings.MinHz) / Math.Log((double)EqSettings.PlotMaxHz / EqSettings.MinHz));
         }
 
         private double HzAt(int x)
         {
             var a = Area;
             double t = Math.Max(0, Math.Min(1, (x - a.Left) / (double)a.Width));
-            return EqSettings.MinHz * Math.Pow((double)EqSettings.MaxHz / EqSettings.MinHz, t);
+            return EqSettings.MinHz * Math.Pow((double)EqSettings.PlotMaxHz / EqSettings.MinHz, t);
         }
 
         private float YOf(double db)
@@ -715,7 +726,7 @@ namespace AudioDuplicator
             using (var zero = new Pen(Color.FromArgb(160, 166, 175)))
             using (var textBrush = new SolidBrush(text))
             {
-                foreach (int hz in new[] { 10, 15, 20, 30, 50, 70, 100, 150, 200, 250 })
+                foreach (int hz in new[] { 10, 15, 20, 30, 50, 70, 100, 150, 200, 250, 350, 500 })
                 {
                     float x = XOf(hz);
                     g.DrawLine(grid, x, a.Top, x, a.Bottom);
@@ -736,7 +747,23 @@ namespace AudioDuplicator
             }
             if (eq == null) return;
 
-            // Response curve, one point per pixel column, clipped to the plot area.
+            if (on)
+            {
+                float cutoffX = XOf(eq.CutoffHz);
+                using (var cutoff = new Pen(Color.FromArgb(120, 107, 114, 128))
+                {
+                    DashStyle = System.Drawing.Drawing2D.DashStyle.Dash
+                })
+                    g.DrawLine(cutoff, cutoffX, a.Top, cutoffX, a.Bottom);
+                string cutoffLabel = "Low-pass " + eq.CutoffHz + " Hz";
+                var labelSize = g.MeasureString(cutoffLabel, _small);
+                float labelX = Math.Max(a.Left + 2, Math.Min(a.Right - labelSize.Width - 2, cutoffX + 4));
+                using (var bg = new SolidBrush(Color.FromArgb(220, Color.White)))
+                    g.FillRectangle(bg, labelX - 1, a.Top + 1, labelSize.Width + 2, labelSize.Height);
+                g.DrawString(cutoffLabel, _small, SystemBrushes.GrayText, labelX, a.Top + 1);
+            }
+
+            // Total response of every peaking band and the low-pass filter, one point per pixel.
             var pts = new PointF[a.Width + 1];
             for (int i = 0; i <= a.Width; i++)
             {
@@ -1208,10 +1235,9 @@ namespace AudioDuplicator
 
         private static void AddEqGroup(Control parent, OutputSlot slot)
         {
-            var group = new GroupBox { Text = EqSettings.Bands + "-band equalizer", Location = new Point(4, 90), Size = new Size(438, 380) };
+            var group = new GroupBox { Text = EqSettings.Bands + "-band equalizer", Location = new Point(4, 90), Size = new Size(438, 390) };
             var start = slot.Eq;
             var on = new CheckBox { Text = "Equalizer", Location = new Point(14, 22), AutoSize = true, Checked = start.On };
-            var flat = new Button { Text = "Flat", Location = new Point(348, 18), Size = new Size(76, 26), Enabled = start.On };
             var plot = new EqPlot { Location = new Point(14, 50), Size = new Size(410, 298), GetEq = () => slot.Eq, Enabled = start.On };
 
             // One read-out per point under the plot (the points are set by dragging them).
@@ -1221,8 +1247,8 @@ namespace AudioDuplicator
             {
                 labels[i] = new Label
                 {
-                    Location = new Point(14 + i * colW, 352),
-                    Size = new Size(colW, 20),
+                    Location = new Point(14 + i * colW, 346),
+                    Size = new Size(colW, 36),
                     TextAlign = ContentAlignment.TopCenter,
                     Enabled = start.On
                 };
@@ -1233,7 +1259,7 @@ namespace AudioDuplicator
             {
                 var eq = slot.Eq;
                 for (int i = 0; i < EqSettings.Bands; i++)
-                    labels[i].Text = (i + 1).ToString(CultureInfo.InvariantCulture) + ": " + FormatHz(eq.FreqHz(i)) + "  " + FormatDb(eq.GainDb(i));
+                    labels[i].Text = (i + 1).ToString(CultureInfo.InvariantCulture) + ": " + FormatHz(eq.FreqHz(i)) + "\n" + FormatDb(eq.GainDb(i));
                 plot.Invalidate();
             };
             Action<EqSettings> apply = eq =>
@@ -1249,15 +1275,12 @@ namespace AudioDuplicator
             {
                 bool v = on.Checked;
                 plot.Enabled = v;
-                flat.Enabled = v;
                 for (int i = 0; i < EqSettings.Bands; i++) labels[i].Enabled = v;
                 apply(slot.Eq.WithOn(v));
             };
-            flat.Click += (s, e) => apply(slot.Eq.Flat());
 
             refresh();
             group.Controls.Add(on);
-            group.Controls.Add(flat);
             group.Controls.Add(plot);
             parent.Controls.Add(group);
         }
@@ -1620,8 +1643,8 @@ namespace AudioDuplicator
                 if (!tone.IsSupported) Log(slot.Name + ": sine tone not available for format " + DescribeFormat(format));
                 var eq = new EqWaveProvider(tone, () => slot.Eq);
                 if (!eq.IsSupported) Log(slot.Name + ": equalizer not available for format " + DescribeFormat(format));
-                // Always-on high cut; its corner follows the highest EQ point (250 Hz when EQ is off).
-                var filter = new LowPassWaveProvider(eq, () => slot.Eq.CutoffHz);
+                // High cut follows the highest EQ point. Off means a true passthrough.
+                var filter = new LowPassWaveProvider(eq, () => slot.Eq.On ? slot.Eq.CutoffHz : 0);
                 if (!filter.IsSupported) Log(slot.Name + ": high-cut filter not available for format " + DescribeFormat(format));
                 IWaveProvider finalProvider = filter;
                 string conversion = "passthrough (no resample, device accepts capture format)";
